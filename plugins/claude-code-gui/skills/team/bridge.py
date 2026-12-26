@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -315,9 +316,25 @@ def chat_file(store, project, identity):
     return store / f"{project}.{identity['target']}.{key}.turn"
 
 
+@contextmanager
+def acquisition_gate(store):
+    """Keep probes and lock acquisition disjoint. Never hold across a turn.
+
+    flock has no portable non-mutating query. Use the existing state directory
+    as a stable gate so even a read-only status call needn't create files.
+    """
+    fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def busy(path):
     try:
-        with path.open('rb') as current:
+        # Close the probed file *before* admitting a worker or another probe.
+        with acquisition_gate(path.parent), path.open('rb') as current:
             fcntl.flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except FileNotFoundError:
         return False
@@ -331,21 +348,22 @@ def turn_locks(store, project, identity):
     # Older helpers take this same outer lock exclusively. Readers may overlap
     # in separate chats. The inner lock prevents racing a thread or pointer.
     level = fcntl.LOCK_EX if identity['mode'] == 'edit' else fcntl.LOCK_SH
-    with (store / (project + '.lock')).open('a') as outer:
-        try:
-            fcntl.flock(outer, level | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('Another bridge turn is running in this project. Wait before editing.')
-        with chat_file(store, project, identity).open('a+') as inner:
+    with (store / (project + '.lock')).open('a') as outer, \
+            chat_file(store, project, identity).open('a+') as inner:
+        with acquisition_gate(store):
+            try:
+                fcntl.flock(outer, level | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError('Another bridge turn is running in this project. Wait before editing.')
             try:
                 fcntl.flock(inner, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError('Chat is busy. Wait or choose another --chat for independent work.')
-            inner.seek(0)
-            inner.truncate()
-            json.dump(identity, inner)
-            inner.flush()
-            yield (outer.fileno(), inner.fileno())
+        inner.seek(0)
+        inner.truncate()
+        json.dump(identity, inner)
+        inner.flush()
+        yield (outer.fileno(), inner.fileno())
 
 
 def desktop_id(value):
@@ -394,10 +412,12 @@ def desktop(store, project, identity, args):
     if identity['target'] != 'claude':
         raise ValueError('Desktop links target Claude only')
     name = identity['channel']
-    if all(v is None for v in (args.bind, args.unbind, args.release)) and not args.claim:
+    if args.lease is not None and args.check is None and args.bind is None:
+        raise ValueError('Use --lease TOKEN with --check or --bind')
+    if args.check is not None and not args.lease:
+        raise ValueError('A live --lease TOKEN is required. Do not send.')
+    if all(v is None for v in (args.bind, args.unbind, args.release, args.check)) and not args.claim:
         link = desktop_links(store, project).get(name, {'desktop': None})
-        if args.check is not None and link['desktop'] != desktop_id(args.check):
-            raise ValueError('Wrong or unbound Desktop chat. Do not send.')
         return dict(link, channel=name)
 
     store.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -408,18 +428,30 @@ def desktop(store, project, identity, args):
             active = json.loads(lease.read_text())
         except FileNotFoundError:
             active = {}
-        if not isinstance(active,dict) or type(active.get('expires',0)) not in (int,float):
+        if (not isinstance(active, dict) or type(active.get('expires',0)) not in (int,float)
+                or (isinstance(active.get('expires'),float) and not math.isfinite(active['expires']))):
             raise ValueError('Invalid Desktop lease')
         now = time.time()
-        if args.release is not None:
-            if (not args.release or active.get('token') != args.release
+        live = active.get('expires',0) > now
+        token = args.release if args.release is not None else args.lease
+        if token is not None:
+            if (not live or not token or active.get('token') != token
                     or active.get('project') != project or active.get('channel') != name):
-                raise ValueError('Desktop lease mismatch')
+                raise ValueError('Expired or mismatched Desktop lease. Do not send.')
+        elif live:
+            raise RuntimeError('Claude Desktop is in use by another bridge action. Wait or use CLI.')
+        if args.release is not None:
             lease.unlink()
             return dict(released=True, channel=name)
-        if active.get('expires',0) > now:
-            raise RuntimeError('Claude Desktop is in use by another bridge action. Wait or use CLI.')
         links = desktop_links(store,project)
+        if args.check is not None:
+            link = links.get(name, {'desktop': None})
+            expected = None if args.check == 'unbound' else desktop_id(args.check)
+            if link['desktop'] != expected:
+                raise ValueError('Wrong or unbound Desktop chat. Do not send.')
+            # Owner and visible ID must both match under the same guard.
+            atomic_json(lease, dict(active, expires=now + DESKTOP_SECONDS))
+            return dict(link, channel=name, seconds=DESKTOP_SECONDS)
         if args.claim:
             token = uuid.uuid4().hex[:16]
             atomic_json(lease,dict(token=token,project=project,channel=name,expires=now+DESKTOP_SECONDS))
@@ -520,6 +552,7 @@ def arguments():
     link = parser.add_mutually_exclusive_group()
     link.add_argument('--claim', action='store_true', help='Reserve shared Desktop controls for 120s')
     link.add_argument('--release', metavar='TOKEN', help='Release the Desktop controls')
+    parser.add_argument('--lease', metavar='TOKEN', help='Verify owner when checking or binding Desktop')
     for action in ('bind','check','unbind'):
         link.add_argument('--' + action, metavar='local_UUID', help='Desktop session ID from Claude')
 
@@ -541,7 +574,7 @@ def main(args=None):
         args = arguments()
     target = args.target
     if args.mode != 'desktop' and (args.claim or any(
-            v is not None for v in (args.bind,args.check,args.unbind,args.release))):
+            v is not None for v in (args.bind,args.check,args.unbind,args.release,args.lease))):
         raise ValueError('Use desktop with --bind, --check or --unbind')
     if args.title is not None and args.bind is None:
         raise ValueError('Use --title with desktop --bind')

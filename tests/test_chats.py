@@ -1,12 +1,16 @@
 """No network. Stub workers stay alive until the test explicitly releases them."""
 import json
+import fcntl
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 if __package__:
@@ -166,8 +170,10 @@ class ChatTests(unittest.TestCase):
         self.assertIsNone(gui('-c','a')['desktop'])
         gui('-c','a','--bind',A,'--title','Review')
         gui('-c','b','--bind',B,'--title','Review')
-        self.assertEqual(gui('-c','a','--check',A)['desktop'],A)
-        self.assertIn('Do not send',gui('-c','a','--check',B,fail=True)['error'])
+        token = gui('-c','a','--claim')['lease']
+        self.assertEqual(gui('-c','a','--check',A,'--lease',token)['desktop'],A)
+        self.assertIn('Do not send',gui('-c','a','--check',B,'--lease',token,fail=True)['error'])
+        gui('-c','a','--release',token)
         gui('-c','a','--bind',B,fail=True)
         gui('-c','c','--bind',A,fail=True)
         gui('-c','a','--unbind',B,fail=True)
@@ -211,3 +217,70 @@ class ChatTests(unittest.TestCase):
         self.assertNotEqual(lease,new)
         self.call('desktop','--release',lease,script=GUI,fail=True)
         self.call('desktop','--release',new,script=GUI)
+
+    def test_check_and_bind_require_current_lease_owner(self):
+        def gui(name,*args,**kwargs):
+            return self.call('desktop','-c',name,*args,script=GUI,**kwargs)
+        token = gui('a','--claim')['lease']
+        gui('a','--check','unbound','--lease',token)
+        gui('a','--bind',A,'--lease',token)
+        gui('a','--check',A,fail=True)
+        gui('a','--check','unbound','--lease',token,fail=True)
+        gui('a','--check',A,'--lease','other',fail=True)
+        gui('a','--check',A,'--lease',token,cwd=self.root,fail=True)
+        gui('b','--bind',B,'--lease',token,fail=True)
+        gui('b','--check','unbound','--lease',token,fail=True)
+        gui('a','--claim','--lease',token,fail=True)
+        self.call('ask','--lease',token,script=GUI,fail=True)
+        path = self.root/'.local/state/claude-codex-team/desktop.lease'
+        def expire(when):
+            path.write_text(json.dumps(dict(json.loads(path.read_text()),expires=when)))
+        expire(time.time()+30)
+        before = path.read_bytes()
+        gui('a','--check',B,'--lease',token,fail=True)
+        self.assertEqual(before,path.read_bytes())
+        gui('a','--check',A,'--lease',token)
+        self.assertGreater(json.loads(path.read_text())['expires'],time.time()+100)
+        expire(0)
+        gui('a','--check',A,'--lease',token,fail=True)
+        replacement = gui('b','--claim')['lease']
+        before = path.read_bytes()
+        gui('a','--check',A,'--lease',token,fail=True)
+        gui('a','--release',token,fail=True)
+        gui('a','--bind',A,'--lease',token,fail=True)
+        self.assertEqual(before,path.read_bytes())
+        gui('b','--release',replacement)
+        # A new claim on the same alias must also reject the previous token.
+        gui('a','--claim')
+        gui('a','--check',A,'--lease',token,fail=True)
+
+    def test_status_and_listing_cannot_falsely_block_dispatch(self):
+        store = self.root
+        base = dict(project=str(self.project),target='claude',channel='probe')
+        worker = dict(base,mode='review')
+        def dispatch():
+            with bridge.turn_locks(store,'p',worker):
+                return True
+        dispatch()
+        flock = fcntl.flock
+        for probe, path in [(bridge.local_status,store/'p.lock'),
+                            (bridge.list_chats,bridge.chat_file(store,'p',base))]:
+            held, release, waiting = (threading.Event() for _ in range(3))
+            def pause(fd, flags):
+                if isinstance(fd,int) and held.is_set():
+                    waiting.set()
+                flock(fd,flags)
+                if getattr(fd,'name',None)==str(path) and not held.is_set():
+                    held.set()
+                    self.assertTrue(release.wait(5))
+            with patch.object(fcntl,'flock',pause), ThreadPoolExecutor(2) as pool:
+                status = pool.submit(probe,store,'p',base)
+                try:
+                    self.assertTrue(held.wait(3))
+                    turn = pool.submit(dispatch)
+                    self.assertTrue(waiting.wait(3))
+                    self.assertFalse(turn.done())
+                finally:
+                    release.set()
+                status.result()
+                self.assertTrue(turn.result())
