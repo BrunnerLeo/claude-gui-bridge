@@ -43,17 +43,23 @@ class TurnError(RuntimeError):
         self.session = session
 
 
-def project_root():
+def project_root(project=None):
+    """Use a declared workspace boundary, never infer it from a parent checkout."""
     cwd = Path.cwd().resolve()
+    selected = project if project is not None else os.environ.get('CLAUDE_PROJECT_DIR')
+    if selected is None or (project is None and selected == ''):
+        return cwd
+    if not selected:
+        raise ValueError('--project requires a directory')
+    source = '--project' if project is not None else 'CLAUDE_PROJECT_DIR'
     try:
-        result = subprocess.run(['git', 'rev-parse', '--show-toplevel'],
-                                capture_output=True, timeout=2, check=True)
-        root = Path(os.fsdecode(result.stdout.rstrip(b'\n'))).resolve(strict=True)
-        if root == cwd or root in cwd.parents:
-            return root
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return cwd
+        root = Path(selected).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ValueError(f'{source} must name an existing project directory') from error
+    if not root.is_dir() or not cwd.is_relative_to(root):
+        raise ValueError(f'{source} must be the current directory or an ancestor. '
+                         'Pass --project with the intended project root.')
+    return root
 
 
 def valid_id(value):
@@ -232,6 +238,9 @@ def check_auth(binary, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=['doctor', 'ask', 'review', 'edit'])
+    parser.add_argument('--project', metavar='DIR',
+                        help='Session and lock root containing the working directory '
+                             '(default: CLAUDE_PROJECT_DIR, then current directory)')
     parser.add_argument('--channel', default='team')
     parser.add_argument('--new', action='store_true')
     parser.add_argument('--timeout', type=int, default=600)
@@ -241,13 +250,13 @@ def main():
     if os.environ.get('TEAM_BRIDGE_ACTIVE'):
         raise RuntimeError('Nested handoff blocked')
     binary = executable(target)
+    root = project_root(args.project)
     if args.mode == 'doctor':
         check_auth(binary, target)
-        return dict(binary=binary, version=run([binary,'--version'], '', 20).strip())
+        return dict(project=str(root), binary=binary, version=run([binary,'--version'], '', 20).strip())
     prompt = sys.stdin.read().strip()
     if not prompt or args.timeout < 1:
         raise ValueError('Provide a task on stdin and a positive timeout')
-    root = project_root()
     store = Path.home() / '.local/state/claude-codex-team'
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
     project = hashlib.sha256(os.fsencode(root)).hexdigest()
@@ -259,7 +268,7 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError('Another bridge turn is running in this directory')
+            raise RuntimeError('Another bridge turn is running in this project')
         previous = saved_session(path, identity) if path.exists() and not args.new else None
         check_auth(binary, target)
         scope = {'ask':'Answer from supplied context only. Do not use tools.',

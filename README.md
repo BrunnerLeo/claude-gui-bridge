@@ -10,14 +10,18 @@ The helpers use Python 3.9+ on macOS and the local CLI accounts. When the Claude
 
 Run from the desired project root. For example, from this repo:
 
-    echo 'Summarize any risks in the current diff.' | python3 plugins/codex-team/skills/team/bridge.py review --channel example
+    echo 'Summarize any risks in the current diff.' | python3 plugins/codex-team/skills/team/bridge.py review --project "$PWD" --channel example
     python3 plugins/claude-code-gui/skills/team/bridge.py doctor
 
 Modes are `ask`, `review`, and `edit`. Use `--new` to replace the saved thread pointer after a successful turn. The local state folder at `~/.local/state/claude-codex-team` stores IDs keyed by project root, target, channel and mode. Each provider keeps its own history. A project lock serializes helper calls. GUI activity and manual edits are outside the lock. Assign one owner per file. After timeouts check work before retrying. Approval, push and delegation rules are agent instructions. The helper also sets an environment guard against nested calls and selects CLI restrictions per mode.
 
 ## Sessions and recovery
 
-- Each Git worktree shares a lock and conversation keys across subfolders. The CLI still runs from the caller's directory. Git root discovery has a two-second timeout. If discovery fails, the current directory is the fallback, so run from the project root for consistent locking. Outside Git, Codex may require you to open the folder in Codex and review its trust prompt or use a trusted checkout.
+Choose the project root consistently. The helper uses `--project DIR` first, then a nonempty `CLAUDE_PROJECT_DIR`, then the current directory. It never searches for a parent Git repository. This keeps independent folders under a shared checkout separate. Paths resolve through symlinks. The root must be an existing directory containing the working directory or the working directory itself. This option selects the conversation and lock only. It does not change the CLI working directory or its permissions.
+
+For example, from either `repos/shop/src` or `repos/shop/tests`, pass `--project ..` to share the shop lock and history. From deeper subfolders pass the same absolute path to `shop`. Without a shared root, subfolders have separate locks and conversations. If Claude supplies the umbrella checkout as its project, override it with the specific project path. Before upgrading, let active turns finish. Start a fresh conversation if an older thread may contain another project's context. No pointers are migrated automatically.
+
+- Outside Git, Codex may require you to open the folder in Codex and review its trust prompt or use a trusted checkout.
 - Saved JSON must contain a UUID and matching project path, target, channel and mode. Older ID-only files cannot be verified. Inspect the old thread, then use `--new` to replace its pointer on success. Provider history remains intact.
 - A resumed ask moves its saved pointer to a unique `.quarantine` file before launch. Only a successful validated answer restores the active pointer. Failed or interrupted asks cannot silently resume that conversation. A failed `--new` leaves the previous, separate conversation intact.
 - A failed turn returns JSON with `status: error` and the session UUID if available from CLI output or validated state. Inspect the thread and worktree before retrying, even when saving the pointer failed. The bridge never retries edits automatically.
@@ -37,7 +41,7 @@ The bundled Claude binary can also install the companion locally. A separate Cla
 
 Keep both packaged bridge.py copies identical. Run `python3 -m unittest discover -s tests -v` for offline checks. The docs/superpowers files record earlier proposals. This README describes the installed behavior.
 
-### Turn restrictions in 0.2.2
+### Turn restrictions in 0.2.3
 
 Codex uses read-only mode for questions and reviews. For questions it also disables shell execution, web search, image viewing and generation. Codex may still expose built-in utilities and supply project instructions. The helper rejects answers with unexpected item types after execution. This check cannot prevent a tool call. Use review when project inspection is needed. Both Codex subagent feature flags are disabled for new and resumed turns. Claude CLI questions use an empty tool list. Desktop sessions retain their own settings.
 

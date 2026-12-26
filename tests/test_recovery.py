@@ -23,7 +23,7 @@ class RecoveryTests(unittest.TestCase):
         self.project = self.home / 'work'
         self.project.mkdir()
         self.state = self.home / '.local/state/claude-codex-team'
-        self.env = dict(os.environ, HOME=str(self.home), TEAM_BRIDGE_ACTIVE='',
+        self.env = dict(os.environ, HOME=str(self.home), TEAM_BRIDGE_ACTIVE='', CLAUDE_PROJECT_DIR='',
                         PATH=str(self.home)+os.pathsep+os.environ['PATH'])
         self.cli = self.home / 'codex'
         self.install("""echo "$@" >> "$HOME/calls"
@@ -74,15 +74,60 @@ echo '{"type":"turn.completed"}'
 
     def test_sibling_resume(self):
         a,b = self.folders()
-        self.call('review',cwd=a)
-        self.call('review',cwd=b)
+        self.call('review','--project','..',cwd=a)
+        self.call('review','--project',str(self.project),cwd=b)
         self.assertIn('resume '+SESSION,(self.home/'calls').read_text().splitlines()[1])
         self.assertEqual(len(list(self.state.glob('*.json'))),1)
 
-    def test_bounded_git_lookup(self):
-        with patch.object(bridge.subprocess,'run',side_effect=subprocess.TimeoutExpired('git',2)) as run:
-            self.assertEqual(bridge.project_root(),Path.cwd().resolve())
-            self.assertEqual(run.call_args.kwargs['timeout'],2)
+    def test_plain_projects_under_parent_git_are_isolated(self):
+        a,b = self.folders()
+        self.call('review',cwd=a)
+        self.call('review',cwd=b)
+        self.assertNotIn('resume',(self.home/'calls').read_text())
+        self.assertEqual({json.loads(p.read_text())['project'] for p in self.state.glob('*.json')},
+                         {str(a),str(b)})
+        self.assertEqual(len(list(self.state.glob('*.lock'))),2)
+        self.call('review',cwd=a)
+        self.assertIn('resume '+SESSION,(self.home/'calls').read_text().splitlines()[-1])
+
+    def test_no_git_discovery_from_deep_folder(self):
+        a,_ = self.folders()
+        nested = a / 'src' / 'feature'
+        nested.mkdir(parents=True)
+        with patch.dict(os.environ,CLAUDE_PROJECT_DIR=''), patch.object(Path,'cwd',return_value=nested), \
+                patch.object(bridge.subprocess,'run') as run:
+            self.assertEqual(bridge.project_root(),nested)
+            run.assert_not_called()
+
+    def test_explicit_overrides_environment_and_aliases_share_state(self):
+        a,_ = self.folders()
+        nested = a/'src'
+        nested.mkdir()
+        alias = self.home/'alias'
+        alias.symlink_to(a, target_is_directory=True)
+        self.env['CLAUDE_PROJECT_DIR'] = str(self.project)
+        self.call('review','--project',str(alias),cwd=nested)
+        self.env['CLAUDE_PROJECT_DIR'] = str(a)
+        self.call('review',cwd=nested)
+        self.assertIn('resume '+SESSION,(self.home/'calls').read_text().splitlines()[1])
+        self.assertEqual(json.loads(next(self.state.glob('*.json')).read_text())['project'],str(a))
+
+    def test_invalid_project_fails_before_launch(self):
+        a,b = self.folders()
+        for bad in (b, a/'missing', self.cli):
+            self.assertIn('--project',self.call('ask','--project',str(bad),cwd=a,fail=True)['error'])
+        self.env['CLAUDE_PROJECT_DIR'] = str(b)
+        self.assertIn('CLAUDE_PROJECT_DIR',self.call('ask',cwd=a,fail=True)['error'])
+        self.assertFalse((self.home/'calls').exists())
+
+    def test_independent_project_locks(self):
+        import fcntl
+        a,b = self.folders()
+        self.call('edit',cwd=a)
+        with next(self.state.glob('*.lock')).open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.call('edit',cwd=b)
+            self.assertIn('Another bridge turn',self.call('edit',cwd=a,fail=True)['error'])
 
     def test_rejected_ask_is_quarantined(self):
         self.call('ask')
@@ -139,6 +184,7 @@ exit %s""" % (SESSION,code))
 
     def test_parent_sigkill_holds_sibling_lock_until_worker_exits(self):
         a,b = self.folders()
+        self.env['CLAUDE_PROJECT_DIR'] = str(self.project)
         busy = self.home/'busy'
         busy.touch()
         ready = self.home/'ready'
