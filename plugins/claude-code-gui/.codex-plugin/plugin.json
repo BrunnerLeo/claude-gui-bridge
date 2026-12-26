@@ -1,6 +1,6 @@
 {
   "name": "claude-code-gui",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Work with Claude Code through desktop sessions or project-specific CLI conversations.",
   "interface": {
     "displayName": "Claude Code GUI",
