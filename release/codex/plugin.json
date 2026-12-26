@@ -1,0 +1,55 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "brunner-code-bridge",
+  "version": "0.3.1",
+  "description": "Review selected Git changes, ask questions and coordinate scoped edits with Claude Code from Codex on a Mac.",
+  "author": {"name": "Leo Brunner"},
+  "homepage": "https://github.com/BrunnerLeo/claude-gui-bridge",
+  "repository": "https://github.com/BrunnerLeo/claude-gui-bridge",
+  "license": "MIT",
+  "keywords": ["code-review", "collaboration", "git", "desktop"],
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "Brunner Code Bridge",
+        "shortDescription": "Review Git changes in parallel",
+        "longDescription": "Ask Claude Code for a second opinion from Codex. Select tracked Git changes, split a review across named background chats and follow up in the same conversations. The local helper sends identical patches once, keeps each affected path visible and coordinates edits so two bridge workers cannot edit the same project at once.\n\nUse the installed Claude Code CLI for background work. On macOS, you can explicitly request Computer Use to work in a visible Claude Desktop chat. Desktop sessions can have broader permissions.\n\nRequires Python 3.9 or later and your own signed-in destination app or CLI. Git is required for patch previews and attachments. Requested handoffs share task content and selected context with your configured provider. Reviews can read additional project files, and authorized edits can change them. This independent plugin is published by Leo Brunner.",
+        "developerName": "Leo Brunner",
+        "category": "Developer Tools",
+        "capabilities": ["Git patch previews", "Parallel code reviews", "Scoped edits", "Named Desktop chats"],
+        "websiteURL": "https://github.com/BrunnerLeo/claude-gui-bridge",
+        "supportURL": "https://github.com/BrunnerLeo/claude-gui-bridge/blob/main/SUPPORT.md",
+        "privacyPolicyURL": "https://github.com/BrunnerLeo/claude-gui-bridge/blob/main/PRIVACY.md",
+        "termsOfServiceURL": "https://github.com/BrunnerLeo/claude-gui-bridge/blob/main/TERMS.md",
+        "defaultPrompt": [
+          "Show the current Claude Code session and its status without sending anything.",
+          "Work with Claude Code as a team. Ask for a read-only review of my changes and verify the findings.",
+          "Use separate Claude Desktop chats named frontend and backend for two read-only reviews. Keep my current conversation untouched."
+        ],
+        "brandColor": "#5046CE",
+        "brandColorDark": "#AAA4FF",
+        "logo": "./assets/icon.png",
+        "logoDark": "./assets/icon-dark.png",
+        "composerIcon": "./assets/icon.png",
+        "composerIconDark": "./assets/icon-dark.png"
+      },
+      "review": {
+        "prompts": [
+          "Show the saved bridge chats for this project and whether a turn is running. Stay offline and leave my windows alone.",
+          "Preview the staged Git changes under src locally. Show which files share an identical patch. Do not send anything to Claude.",
+          "Ask Claude Code to review src and tests in separate background chats. Verify the reported bugs before summarizing them.",
+          "Continue the CLI chat named tests. Ask Claude to explain its highest priority finding without editing any files.",
+          "Ask Claude Code to fix a typo in README.md only. Check the resulting diff and leave it uncommitted.",
+          "Draft a question in the Claude Desktop chat named frontend. Leave it unsent and preserve any existing draft."
+        ],
+        "commerce": false,
+        "commerce_description": "The plugin sells nothing and processes no payments. Users manage their provider accounts separately."
+      },
+      "publication": {
+        "countries": [],
+        "release_notes": "Version 0.3.1 adds compact Git attachments, low-effort questions and input warnings. It verifies Desktop reservations before sending and prevents chat status checks from rejecting a new turn."
+      }
+    }
+  }
+}

@@ -105,6 +105,8 @@ The bundled Claude binary can also install the companion locally. A separate Cla
 
 Keep both packaged bridge.py copies identical. Run `python3 -m unittest discover -s tests -v` for offline checks. The docs/superpowers files record earlier proposals. This README describes the installed behavior.
 
+The [Codex store candidate](release/codex/README.md) includes the listing, brand assets and instructions to build the ZIP locally. The package is awaiting eligibility confirmation.
+
 ### Turn restrictions
 
 Codex uses read-only mode for questions and reviews. For questions it also disables shell execution, web search, image viewing and generation. Codex may still expose built-in utilities and supply project instructions. The helper rejects answers with unexpected item types after execution. This check cannot prevent a tool call. Use review when project inspection is needed. Both Codex subagent feature flags are disabled for new and resumed turns. Claude CLI questions use an empty tool list. Desktop sessions retain their own settings.
