@@ -26,6 +26,7 @@ class EfficiencyTests(unittest.TestCase):
                         TEAM_BRIDGE_ACTIVE='', CLAUDE_PROJECT_DIR='',
                         PATH=str(self.root)+os.pathsep+os.environ['PATH'])
         self.env.pop('TEAM_BRIDGE_MAX_CHARS', None)
+        self.env.pop('TEAM_BRIDGE_WARN_TOKENS', None)
         self.metrics = dict(input_tokens=137, cached_input_tokens=90, output_tokens=7,
                             reasoning_output_tokens=0)
         self.text = 'result with ünicode\n  preserved indentation'
@@ -100,7 +101,8 @@ cat <<'END'
         result=json.loads(self.invoke('ask','--usage'))
         self.assertEqual(result['usage'],self.metrics)
         state=next(self.state.glob('*.json')).read_text()
-        self.assertEqual(set(json.loads(state)),{'project','target','channel','mode','session','usage'})
+        self.assertEqual(set(json.loads(state)),{'project','target','channel','mode','session','usage',
+                                                 'last_input_tokens'})
         for value in ('private question','result with','other'):
             self.assertNotIn(value,state)
         status=json.loads(self.invoke('status'))
@@ -138,6 +140,51 @@ cat <<'END'
         result=json.loads(self.invoke('ask','--target','claude','--usage'))
         self.assertEqual(result['usage'],raw)
         self.assertEqual(result['reply'],'reply')
+
+    def test_quick_only_lowers_effort_for_simple_asks(self):
+        self.cli('claude',json.dumps(dict(session_id=SESSION,result='reply')))
+        for target in ['claude','codex']:
+            for mode in ['review','edit','doctor']:
+                self.invoke(mode,'--target',target,'--quick',fail=True)
+            for new in (True,False):
+                self.invoke('ask','--target',target,'--quick')
+                cmd = (self.home/'calls').read_text().splitlines()[-1]
+                self.assertIn('--effort low',cmd)
+                self.assertEqual('resume' in cmd,not new)
+                self.assertNotIn('--bare',cmd)
+                self.assertIn('--restricted' if target=='claude' else 'read-only',cmd)
+            self.invoke('ask','--target',target)
+            self.assertNotIn('--effort',(self.home/'calls').read_text().splitlines()[-1])
+
+    def test_claude_input_alert_once_and_persistent_local_status(self):
+        self.env['TEAM_BRIDGE_WARN_TOKENS']='200'
+        # Some integrations supply both names for the same cache writes.
+        usage=dict(input_tokens=20,cache_creation_input_tokens=90,cache_write_input_tokens=90,
+                   cache_read_input_tokens=90,output_tokens=99)
+        self.cli('claude',json.dumps(dict(session_id=SESSION,result='reply',usage=usage)))
+        args=['--target','claude']
+        self.assertIn('200 input',json.loads(self.invoke('ask',*args))['warning'])
+        self.assertNotIn('warning',json.loads(self.invoke('ask',*args)))
+        self.assertIn('warning',json.loads(self.invoke('status',*args))['sessions']['ask'])
+        for limit in ('0','201'):
+            status=json.loads(self.invoke('status',*args,'--warn-tokens',limit))
+            self.assertNotIn('warning',status['sessions']['ask'])
+        self.invoke('ask','--warn-tokens','-1',fail=True)
+
+    def test_quiet_warning_keeps_stdout_plain_and_codex_counts_increment_only(self):
+        self.env['TEAM_BRIDGE_WARN_TOKENS']='137'
+        result = subprocess.run([sys.executable,str(SCRIPT),'ask','-q'],input='ping',cwd=self.root,
+                                capture_output=True,text=True,env=self.env,timeout=6,check=True)
+        self.assertEqual(result.stdout,self.text+'\n')
+        self.assertIn('137 input',result.stderr)
+        for total,expected in [(237,False),(400,True),(5,False)]:
+            self.events[-1]['usage'].update(input_tokens=total)
+            self.cli('codex','\n'.join(map(json.dumps,self.events)))
+            response=json.loads(self.invoke('ask'))
+            self.assertEqual('warning' in response,expected)
+            self.assertEqual('warning' in json.loads(self.invoke('status'))['sessions']['ask'],expected)
+        self.assertIsNone(bridge.turn_input('codex',self.metrics,{},True))
+        self.assertIsNone(bridge.turn_input('claude',{}, {},False))
 
     def test_missing_or_malformed_usage(self):
         self.assertEqual(bridge.token_counts(dict(input_tokens=True,output_tokens=-1,

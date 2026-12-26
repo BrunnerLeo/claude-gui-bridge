@@ -82,12 +82,14 @@ def saved_state(path, identity):
         raise ValueError('Invalid, mismatched or legacy session state. Inspect it or use --new.') from error
 
 
-def save_session(path, identity, session, usage, delta):
+def save_session(path, identity, session, usage, delta, last_input=None):
     state = dict(identity, session=session)
     if usage:
         state['usage'] = usage
         if delta:
             state['since_last_save'] = delta
+        if last_input is not None:
+            state['last_input_tokens'] = last_input
     atomic_json(path, state)
 
 
@@ -184,7 +186,8 @@ def run(args, data, timeout, lock_fds=()):
             signal.signal(sig, handler)
 
 
-def command(binary, target, mode, session):
+def command(binary, target, mode, session, quick=False):
+    effort = ['--effort','low'] if quick else []
     if target == 'codex':
         args = [binary, 'exec', '--ignore-user-config',
                 '-c', 'features.apps=false', '-c', 'features.plugins=false',
@@ -196,13 +199,13 @@ def command(binary, target, mode, session):
             args += ['--web-search', 'disabled']
             for feature in ('shell_tool', 'unified_exec', 'view_image', 'image_generation'):
                 args += ['--disable', feature]
-        return args + (['resume', session] if session else ['--no-subagents']) + ['-']
+        return args + effort + (['resume', session] if session else ['--no-subagents']) + ['-']
     tools = {'ask': '', 'review': 'Read,Glob,Grep', 'edit': 'Read,Glob,Grep,Edit,Write'}[mode]
     args = [binary, '-p', '--restricted', '--strict-mcp-config', '--output-format', 'json',
             '--permission-mode', 'dontAsk', '--tools', tools]
     if tools:
         args += ['--allowedTools', tools]
-    return args + (['--resume', session] if session else [])
+    return args + effort + (['--resume', session] if session else [])
 
 
 def token_counts(raw):
@@ -239,6 +242,21 @@ def usage_report(target, counts, delta):
     if delta and target == 'codex':
         report['since_last_save'] = delta
     return report
+
+
+def turn_input(target, counts, delta, resumed):
+    """Estimate input volume including cache reads, never pricing or context size."""
+    if target == 'codex':
+        return (delta if resumed else counts).get('input_tokens')
+    if 'input_tokens' in counts:
+        writes = counts.get('cache_creation_input_tokens', counts.get('cache_write_input_tokens', 0))
+        return counts['input_tokens'] + counts.get('cache_read_input_tokens', 0) + writes
+
+
+def input_warning(tokens, threshold):
+    if threshold and type(tokens) is int and tokens >= threshold:
+        return {'warning': f'{tokens} input tokens incl. cache. Use --new with a short summary if context is stale.'}
+    return {}
 
 
 def parse(target, output, mode=None, usage=None):
@@ -506,7 +524,7 @@ def list_chats(store, project, identity):
     return dict(channel=identity['channel'], chats=dict(sorted(rows.items())))
 
 
-def local_status(store, project, identity):
+def local_status(store, project, identity, warn_tokens=32000):
     """Snapshot only. Never invoke a provider, open a transcript or create state."""
     project_busy = busy(store / (project + '.lock'))
     chat_busy = busy(chat_file(store, project, identity))
@@ -526,6 +544,7 @@ def local_status(store, project, identity):
         if counts:
             delta = token_counts(state.get('since_last_save'))
             sessions[mode].update(usage_report(identity['target'], counts, delta))
+            sessions[mode].update(input_warning(state.get('last_input_tokens'), warn_tokens))
     return dict(identity, busy=project_busy, chat_busy=chat_busy, sessions=sessions)
 
 
@@ -557,6 +576,9 @@ def arguments():
         link.add_argument('--' + action, metavar='local_UUID', help='Desktop session ID from Claude')
 
     parser.add_argument('--new', action='store_true')
+    parser.add_argument('--quick', action='store_true', help='Use low effort for a simple ask')
+    parser.add_argument('--warn-tokens', type=int, default=os.getenv('TEAM_BRIDGE_WARN_TOKENS', '32000'),
+                        help='Warn when input including cache reaches this many tokens (0 disables)')
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--target', choices=['claude','codex'], default=TARGET)
     output = parser.add_mutually_exclusive_group()
@@ -573,6 +595,10 @@ def main(args=None):
     if args is None:
         args = arguments()
     target = args.target
+    if args.quick and args.mode != 'ask':
+        raise ValueError('--quick is only available for simple ask turns')
+    if args.warn_tokens < 0:
+        raise ValueError('Provide a nonnegative --warn-tokens threshold')
     if args.mode != 'desktop' and (args.claim or any(
             v is not None for v in (args.bind,args.check,args.unbind,args.release,args.lease))):
         raise ValueError('Use desktop with --bind, --check or --unbind')
@@ -590,7 +616,7 @@ def main(args=None):
     if args.mode == 'desktop':
         return desktop(store, project, identity, args)
     if args.mode == 'status':
-        return local_status(store, project, identity)
+        return local_status(store, project, identity, args.warn_tokens)
     if args.mode == 'doctor':
         binary = executable(target)
         check_auth(binary, target)
@@ -622,13 +648,14 @@ def main(args=None):
         session = previous
         output = ''
         try:
-            output = run(command(binary, target, args.mode, previous), task, args.timeout,
+            output = run(command(binary, target, args.mode, previous, args.quick), task, args.timeout,
                          lock_fds=lock_fds)
             session, reply = parse(target, output, args.mode, usage)
             if previous and previous != session:
                 raise RuntimeError('Unexpected session change.')
             delta = usage_delta(target, usage, saved)
-            save_session(path, identity, session, usage, delta)
+            last_input = turn_input(target, usage, delta, bool(previous))
+            save_session(path, identity, session, usage, delta, last_input)
         except UntrustedProject:
             if quarantine:
                 quarantine.replace(path)
@@ -649,6 +676,9 @@ def main(args=None):
         result = dict(session=session, reply=reply, channel=args.channel, mode=args.mode)
         if args.usage:
             result.update(usage_report(target, usage, delta))
+        # Warn on crossing the threshold. Status retains the advisory for later inspection.
+        if not input_warning((saved or {}).get('last_input_tokens'), args.warn_tokens):
+            result.update(input_warning(last_input, args.warn_tokens))
         return result
 
 
@@ -662,6 +692,8 @@ if __name__ == '__main__':
             response['session'] = error.session
         response.update(status='error',error=str(error) or 'Invalid CLI response')
     if response['status'] == 'ok' and args.quiet and 'reply' in response:
+        if 'warning' in response:
+            print(response['warning'], file=sys.stderr)
         print(response['reply'])
     elif response['status'] == 'ok' and args.quiet and response.get('released'):
         print('released')
