@@ -1,0 +1,9 @@
+{
+  "name": "local-team-bridge",
+  "owner": {"name": "Local Team Bridge"},
+  "plugins": [{
+    "name": "codex-team",
+    "source": "./plugins/codex-team",
+    "description": "Ask Codex, request a review or delegate project edits from Claude Code."
+  }]
+}

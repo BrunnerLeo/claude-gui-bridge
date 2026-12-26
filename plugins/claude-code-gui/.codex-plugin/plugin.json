@@ -1,0 +1,18 @@
+{
+  "name": "claude-code-gui",
+  "version": "0.2.1",
+  "description": "Work with Claude Code through desktop sessions or project-specific CLI conversations.",
+  "interface": {
+    "displayName": "Claude Code GUI",
+    "shortDescription": "Team up with Claude Code",
+    "longDescription": "Work with Claude Code through desktop sessions or project-specific CLI conversations. Pair with the codex-team companion in Claude Code for reciprocal reviews and handoffs.",
+    "category": "Developer Tools",
+    "capabilities": [],
+    "defaultPrompt": [
+      "Show the current Claude Code session and its status without sending anything.",
+      "Work with Claude Code as a team. Ask for a read-only review of my changes and verify the findings.",
+      "Draft a follow-up in Claude Code without sending it."
+    ]
+  },
+  "skills": "./skills/"
+}

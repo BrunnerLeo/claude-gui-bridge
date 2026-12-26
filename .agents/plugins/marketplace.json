@@ -1,0 +1,10 @@
+{
+  "name": "claude-gui-local",
+  "interface": {"displayName": "Local Claude GUI"},
+  "plugins": [{
+    "name": "claude-code-gui",
+    "source": {"source": "local", "path": "./plugins/claude-code-gui"},
+    "policy": {"installation": "AVAILABLE", "authentication": "ON_USE"},
+    "category": "Developer Tools"
+  }]
+}
