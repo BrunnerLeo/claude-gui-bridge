@@ -1,5 +1,6 @@
 """One bounded turn with the other agent. Python 3.9+, macOS/Linux."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -10,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 TARGET = 'codex' if (Path(__file__).resolve().parents[2] / '.claude-plugin').is_dir() else 'claude'
@@ -80,14 +82,18 @@ def saved_state(path, identity):
 
 
 def save_session(path, identity, session, usage, delta):
+    state = dict(identity, session=session)
+    if usage:
+        state['usage'] = usage
+        if delta:
+            state['since_last_save'] = delta
+    atomic_json(path, state)
+
+
+def atomic_json(path, state):
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as tmp:
         pending = Path(tmp.name)
         try:
-            state = dict(identity, session=session)
-            if usage:
-                state['usage'] = usage
-                if delta:
-                    state['since_last_save'] = delta
             json.dump(state, tmp)
             tmp.flush()
             os.fsync(tmp.fileno())
@@ -126,7 +132,7 @@ except OSError as exc:
 """
 
 
-def run(args, data, timeout, lock_fd=None):
+def run(args, data, timeout, lock_fds=()):
     # Install before spawning. A signal during Popen is handled as soon as
     # the process group ID is available, without interrupting Popen itself.
     child = None
@@ -144,10 +150,9 @@ def run(args, data, timeout, lock_fd=None):
     handlers = {sig: signal.signal(sig, stop) for sig in
                 (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
-        inherited = () if lock_fd is None else (lock_fd,)
-        if inherited:
+        if lock_fds:
             args = [sys.executable, '-I', '-S', '-c', GUARD, *args]
-        child = subprocess.Popen(args, text=True, errors='replace', pass_fds=inherited,
+        child = subprocess.Popen(args, text=True, errors='replace', pass_fds=lock_fds,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, start_new_session=True,
                                  env=dict(os.environ, TEAM_BRIDGE_ACTIVE='1'))
@@ -288,16 +293,191 @@ def session_file(store, project, identity):
     return store / (key + '.json')
 
 
+def chat_name(explicit, target):
+    if explicit is not None:
+        if not explicit.strip() or not explicit.isprintable():
+            raise ValueError('Choose a nonempty, printable chat name')
+        return explicit
+    # Different host chats must not inherit one another's project context.
+    sources = (('CODEX_THREAD_ID', 'CODEX_SESSION_ID') if target == 'claude'
+               else ('CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID'))
+    for name in sources:
+        value = os.getenv(name)
+        if value:
+            sender = 'codex' if target == 'claude' else 'claude'
+            return sender + '-' + hashlib.sha256(value.encode()).hexdigest()[:16]
+    return 'team'
+
+
+def chat_file(store, project, identity):
+    # Stable inode: never replace/unlink a lock file while another process uses it.
+    key = hashlib.sha256(identity['channel'].encode()).hexdigest()
+    return store / f"{project}.{identity['target']}.{key}.turn"
+
+
+def busy(path):
+    try:
+        with path.open('rb') as current:
+            fcntl.flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+@contextmanager
+def turn_locks(store, project, identity):
+    # Older helpers take this same outer lock exclusively. Readers may overlap
+    # in separate chats. The inner lock prevents racing a thread or pointer.
+    level = fcntl.LOCK_EX if identity['mode'] == 'edit' else fcntl.LOCK_SH
+    with (store / (project + '.lock')).open('a') as outer:
+        try:
+            fcntl.flock(outer, level | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Another bridge turn is running in this project. Wait before editing.')
+        with chat_file(store, project, identity).open('a+') as inner:
+            try:
+                fcntl.flock(inner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError('Chat is busy. Wait or choose another --chat for independent work.')
+            inner.seek(0)
+            inner.truncate()
+            json.dump(identity, inner)
+            inner.flush()
+            yield (outer.fileno(), inner.fileno())
+
+
+def desktop_id(value):
+    # Only accept a single local session identifier copied from Claude's AX view.
+    if not isinstance(value, str) or not value.startswith('local_'):
+        raise ValueError('Expected local_UUID from the visible Claude session')
+    return 'local_' + valid_id(value[6:])
+
+
+def desktop_links(store, project):
+    path = store / (project + '.desktop')
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get('links'), dict) or data.get('project') != project:
+        raise ValueError('Invalid Desktop links for this project')
+    links = {}
+    seen = set()
+    for name, binding in data['links'].items():
+        if not isinstance(binding, dict):
+            raise ValueError('Invalid Desktop link')
+        session = desktop_id(binding.get('desktop'))
+        if session in seen:
+            raise ValueError('Ambiguous Desktop links')
+        seen.add(session)
+        links[chat_name(name, 'claude')] = desktop_link(session, binding.get('title'))
+    return links
+
+
+def desktop_link(value, title):
+    link = {'desktop': value}
+    if title is not None:
+        if not isinstance(title, str) or not title.isprintable() or not title.strip() or len(title) > 200:
+            raise ValueError('Provide a short single-line Desktop title')
+        link['title'] = title
+    return link
+
+
+# Serializes cooperating GUI actions across projects. The user always retains
+# control of their window, so the sender must also verify focus and ID in the UI.
+DESKTOP_SECONDS = 120
+
+
+def desktop(store, project, identity, args):
+    if identity['target'] != 'claude':
+        raise ValueError('Desktop links target Claude only')
+    name = identity['channel']
+    if all(v is None for v in (args.bind, args.unbind, args.release)) and not args.claim:
+        link = desktop_links(store, project).get(name, {'desktop': None})
+        if args.check is not None and link['desktop'] != desktop_id(args.check):
+            raise ValueError('Wrong or unbound Desktop chat. Do not send.')
+        return dict(link, channel=name)
+
+    store.mkdir(mode=0o700,parents=True,exist_ok=True)
+    lease = store / 'desktop.lease'
+    with (store / 'desktop.guard').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            active = json.loads(lease.read_text())
+        except FileNotFoundError:
+            active = {}
+        if not isinstance(active,dict) or type(active.get('expires',0)) not in (int,float):
+            raise ValueError('Invalid Desktop lease')
+        now = time.time()
+        if args.release is not None:
+            if (not args.release or active.get('token') != args.release
+                    or active.get('project') != project or active.get('channel') != name):
+                raise ValueError('Desktop lease mismatch')
+            lease.unlink()
+            return dict(released=True, channel=name)
+        if active.get('expires',0) > now:
+            raise RuntimeError('Claude Desktop is in use by another bridge action. Wait or use CLI.')
+        links = desktop_links(store,project)
+        if args.claim:
+            token = uuid.uuid4().hex[:16]
+            atomic_json(lease,dict(token=token,project=project,channel=name,expires=now+DESKTOP_SECONDS))
+            return dict(links.get(name,{'desktop':None}), channel=name, lease=token,
+                        seconds=DESKTOP_SECONDS)
+        if args.bind is not None:
+            value = desktop_id(args.bind)
+            if name in links and links[name]['desktop'] != value:
+                raise ValueError('Chat already bound. Verify and unbind its old ID first.')
+            if any(k != name and v['desktop'] == value for k,v in links.items()):
+                raise ValueError('Desktop session already belongs to another chat')
+            if name not in links or args.title is not None:
+                links[name] = desktop_link(value, args.title)
+        else:
+            if links.get(name,{}).get('desktop') != desktop_id(args.unbind):
+                raise ValueError('Desktop session mismatch. Link unchanged.')
+            del links[name]
+        atomic_json(store / (project + '.desktop'),dict(project=project,links=links))
+        return dict(links.get(name, {'desktop': None}), channel=name)
+
+
+def list_chats(store, project, identity):
+    """List only this project's validated metadata, including running first turns."""
+    target = identity['target']
+    rows = {}
+    for path in store.glob(f'{project}.{target}.*.turn'):
+        if not busy(path):
+            continue
+        try:
+            running = json.loads(path.read_text())
+            name = running['channel']
+            if (isinstance(name, str) and running.get('project') == identity['project']
+                    and running.get('target') == target and path == chat_file(store,project,running)):
+                rows[name] = {'busy': True}
+        except (ValueError, KeyError, TypeError, OSError):
+            continue
+    for path in store.glob('*.json'):
+        try:
+            data = json.loads(path.read_text())
+            name, mode = data['channel'], data['mode']
+            if not isinstance(name,str) or not name.isprintable() or mode not in ('ask','review','edit'):
+                continue
+            expected = dict(identity, channel=name, mode=mode)
+            if (path == session_file(store,project,expected)
+                    and all(data.get(k) == v for k,v in expected.items()) and valid_id(data['session'])):
+                rows.setdefault(name,{}).setdefault('modes',[]).append(mode)
+        except (ValueError, KeyError, TypeError, OSError):
+            continue
+    if target == 'claude':
+        for name,value in desktop_links(store,project).items():
+            rows.setdefault(name,{}).update(value)
+    return dict(channel=identity['channel'], chats=dict(sorted(rows.items())))
+
+
 def local_status(store, project, identity):
     """Snapshot only. Never invoke a provider, open a transcript or create state."""
-    busy = False
-    try:
-        with (store / (project + '.lock')).open('rb') as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except FileNotFoundError:
-        pass
-    except BlockingIOError:
-        busy = True
+    project_busy = busy(store / (project + '.lock'))
+    chat_busy = busy(chat_file(store, project, identity))
     sessions = {}
     for mode in ('ask', 'review', 'edit'):
         expected = dict(identity, mode=mode)
@@ -314,7 +494,7 @@ def local_status(store, project, identity):
         if counts:
             delta = token_counts(state.get('since_last_save'))
             sessions[mode].update(usage_report(identity['target'], counts, delta))
-    return dict(identity, busy=busy, sessions=sessions)
+    return dict(identity, busy=project_busy, chat_busy=chat_busy, sessions=sessions)
 
 
 def task_text(target, mode, prompt):
@@ -330,11 +510,19 @@ def task_text(target, mode, prompt):
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['doctor', 'status', 'ask', 'review', 'edit'])
+    parser.add_argument('mode', choices=['doctor', 'status', 'chats', 'desktop', 'ask', 'review', 'edit'])
     parser.add_argument('-p', '--project', metavar='DIR',
                         help='Session and lock root containing the working directory '
                              '(default: CLAUDE_PROJECT_DIR, then current directory)')
-    parser.add_argument('--channel', default='team')
+    parser.add_argument('-c', '--chat', '--channel', dest='channel',
+                        help='Named chat. Default: isolated host thread, or team outside the apps.')
+    parser.add_argument('--title', help='Optional local sidebar hint with --bind')
+    link = parser.add_mutually_exclusive_group()
+    link.add_argument('--claim', action='store_true', help='Reserve shared Desktop controls for 120s')
+    link.add_argument('--release', metavar='TOKEN', help='Release the Desktop controls')
+    for action in ('bind','check','unbind'):
+        link.add_argument('--' + action, metavar='local_UUID', help='Desktop session ID from Claude')
+
     parser.add_argument('--new', action='store_true')
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--target', choices=['claude','codex'], default=TARGET)
@@ -352,12 +540,22 @@ def main(args=None):
     if args is None:
         args = arguments()
     target = args.target
+    if args.mode != 'desktop' and (args.claim or any(
+            v is not None for v in (args.bind,args.check,args.unbind,args.release))):
+        raise ValueError('Use desktop with --bind, --check or --unbind')
+    if args.title is not None and args.bind is None:
+        raise ValueError('Use --title with desktop --bind')
+    args.channel = chat_name(args.channel, target)
     if os.environ.get('TEAM_BRIDGE_ACTIVE'):
         raise RuntimeError('Nested handoff blocked')
     root = project_root(args.project)
     store = Path.home() / '.local/state/claude-codex-team'
     project = hashlib.sha256(os.fsencode(root)).hexdigest()
     identity = dict(project=str(root), target=target, channel=args.channel)
+    if args.mode == 'chats':
+        return list_chats(store, project, identity)
+    if args.mode == 'desktop':
+        return desktop(store, project, identity, args)
     if args.mode == 'status':
         return local_status(store, project, identity)
     if args.mode == 'doctor':
@@ -376,11 +574,7 @@ def main(args=None):
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
     identity['mode'] = args.mode
     path = session_file(store, project, identity)
-    with (store / (project + '.lock')).open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('Another bridge turn is running in this project')
+    with turn_locks(store, project, identity) as lock_fds:
         saved = saved_state(path, identity) if not args.new and path.exists() else None
         previous = saved['session'] if saved else None
         check_auth(binary, target)
@@ -396,7 +590,7 @@ def main(args=None):
         output = ''
         try:
             output = run(command(binary, target, args.mode, previous), task, args.timeout,
-                         lock_fd=lock.fileno())
+                         lock_fds=lock_fds)
             session, reply = parse(target, output, args.mode, usage)
             if previous and previous != session:
                 raise RuntimeError('Unexpected session change.')
@@ -436,6 +630,15 @@ if __name__ == '__main__':
         response.update(status='error',error=str(error) or 'Invalid CLI response')
     if response['status'] == 'ok' and args.quiet and 'reply' in response:
         print(response['reply'])
+    elif response['status'] == 'ok' and args.quiet and response.get('released'):
+        print('released')
+    elif response['status'] == 'ok' and args.quiet and 'desktop' in response:
+        if 'lease' in response:
+            print('lease=' + response['lease'], end=' ')
+        print(response['desktop'] or 'unbound', end='')
+        print(' ' + response['title'] if 'title' in response else '')
+    elif response['status'] == 'ok' and args.quiet and 'chats' in response:
+        print(json.dumps(response['chats'],ensure_ascii=False,separators=(',',':')))
     else:
         print(json.dumps(response, ensure_ascii=False, separators=(',', ':')))
     sys.exit(int(response['status'] != 'ok'))

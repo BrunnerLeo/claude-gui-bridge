@@ -1,5 +1,5 @@
 {
   "name": "codex-team",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "Coordinate with Codex in a project-specific thread from Claude Code."
 }

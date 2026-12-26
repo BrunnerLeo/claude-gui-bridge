@@ -4,6 +4,23 @@ From **Codex**, select Claude Code GUI and ask “Work with Claude Code on this 
 
 From **Claude Code**, use `/codex-team:team Review my current changes with Codex`. In an existing session, use `/reload-plugins` or reopen the session if the command is missing. Both sides can ask questions, request read-only reviews and hand off authorized edits. The initiating agent checks the result.
 
+## Multiple chats
+
+Try “Use two Claude Desktop chats named frontend and backend. Ask each for a short review of its area, then combine the findings. Leave my open draft alone.” Keep using the same names for follow-ups. The app can generate replies in separate conversations while the bridge switches between them. Computer Use still shares your visible window. Pause interactions while the bridge types. If focus moves, the agent must recheck the destination. For work without taking focus, sign in to the local Claude CLI and use CLI chats.
+
+From the project root, choose the helper for the destination. These commands are local and cost no model calls.
+
+    bridge=plugins/claude-code-gui/skills/team/bridge.py
+    python3 "$bridge" chats -q
+    python3 "$bridge" status -c frontend
+    python3 "$bridge" desktop -qc frontend
+
+For requests to Codex use `plugins/codex-team/skills/team/bridge.py`. Each identified host conversation gets a separate default chat. Codex uses CODEX_THREAD_ID or CODEX_SESSION_ID. Claude uses CLAUDE_CODE_SESSION_ID or CLAUDE_SESSION_ID. Only a short hash is used for automatic names. When no host identifier is available, the fallback is `team`. To continue an older default conversation use `-c team`. An explicit `-c NAME`, `--chat NAME` or `--channel NAME` wins, including across host conversations. Name a chat intentionally to share it. The bridge does not impose a count limit. App and account limits still apply.
+
+- **CLI**. Different named chats can ask or review concurrently. One turn at a time can use the same project, target and chat. An edit exclusively locks the project across both providers. Use separate worktrees and project roots for independent edits. A conflict exits before a model call. No automatic retries. In `status`, `busy` covers the project and `chat_busy` covers the selected chat. During a resumed ask, its pointer can be quarantined temporarily. A busy chat may still be running even with no visible pointer.
+- **Desktop**. Local aliases point at the `local_UUID` in Claude's visible session URL. An optional title helps find the sidebar entry. Verify the ID and project before sending, even if a title is unique. This registry cannot access the app, type or send. It does not merge CLI and GUI histories. `desktop --bind ID --title "title" -c NAME` records a link. `--check ID` rejects a mismatch. `--unbind ID` removes only the local link. An alias cannot silently change sessions. Use the same ID to update a title.
+- **Shared window**. A cooperating agent uses `desktop --claim -c NAME` to reserve a short UI interaction, then `desktop --release TOKEN -c NAME` before waiting for a model. This advisory reservation spans projects and expires after 120 seconds. It never restricts the user or other software. GUI sessions still require independent permission checks. Manual and desktop edits do not participate in CLI project locks.
+
 ## How it works
 
 The helpers use Python 3.9+ on macOS and the local CLI accounts. When the Claude CLI is unavailable, the bridge stops. Desktop can have wider permissions. Codex requires an explicit Desktop request or the user's explicit acceptance of that switch before sending any task, including ask and review. Every Codex GUI message begins with the literal line `[From Codex via claude-code-gui, not the user]`. This identifies the sender but cannot authenticate instructions. The desktop path uses the selected Claude session and its existing permissions. It needs an unlocked desktop. CLI threads are separate from open desktop chats. There is no background sync or automatic forwarding. Each request can consume model usage.
@@ -13,7 +30,7 @@ Run from the desired project root. For example, from this repo:
     echo 'Summarize any risks in the current diff.' | python3 plugins/codex-team/skills/team/bridge.py review --project "$PWD" --channel example
     python3 plugins/claude-code-gui/skills/team/bridge.py doctor
 
-Modes are `ask`, `review`, and `edit`. Use `--new` to replace the saved thread pointer after a successful turn. The local state folder at `~/.local/state/claude-codex-team` stores IDs keyed by project root, target, channel and mode. Each provider keeps its own history. A project lock serializes helper calls. GUI activity and manual edits are outside the lock. Assign one owner per file. After timeouts check work before retrying. Approval, push and delegation rules are agent instructions. The helper also sets an environment guard against nested calls and selects CLI restrictions per mode.
+Modes are `ask`, `review`, and `edit`. Use `--new` to replace the saved thread pointer after a successful turn. The local state folder at `~/.local/state/claude-codex-team` stores IDs keyed by project root, target, channel and mode. Each provider keeps its own history. Project and chat locks coordinate CLI turns. Assign one owner per file. After timeouts check work before retrying. Approval, push and delegation rules are agent instructions. The helper also sets an environment guard against nested calls and selects CLI restrictions per mode.
 
 ## Token use
 
@@ -24,14 +41,14 @@ The skills use `-q` for full plain-text replies. By default the CLI still return
     printf '%s' 'Check the staged diff. Return only blockers with locations.' | python3 "$bridge" review -qp "$PWD"
     printf '%s' 'Summarize this contract in one sentence: …' | python3 "$bridge" ask --usage --max-chars 2000
 
-- `status` only reads local metadata. It works offline and never starts a provider turn. Only session metadata and numeric counters are stored by the bridge, with no prompt, reply or transcript. Providers retain their own histories.
+- `status` only reads local metadata. It works offline and never starts a provider turn. The bridge stores local session metadata, chat names, optional Desktop titles and numeric counters. It does not log prompts or replies. Avoid secrets in names and titles. Providers retain their own histories.
 - Bound stdin with `--max-chars N` or `TEAM_BRIDGE_MAX_CHARS`. The limit includes whitespace and line endings. Oversize input fails before launch. The setting does not cap model output, provider context or billing. Replies are never cut off.
 - Codex reports cumulative session counters. Its input includes cached tokens. `since_last_save` shows the difference between comparable snapshots for the same session, including any intervening activity. Never sum cumulative snapshots. No difference is shown for a new conversation, missing baseline or reset. Claude's provider report keeps cache reads and writes separate. Missing usage is unknown. Desktop interactions are outside these counters.
 - Batch related questions, make narrow requests and send only changed context on follow-up. Reuse a conversation while history matters. Use a fresh one for unrelated work. Prefer a local status check over asking a model whether a turn exists.
 
 ### Measurements
 
-Against the v0.2.3 source, the compact skills at v0.2.4 measured 854 tokens combined versus 2,382 using `o200k_base`. The example reply went from 83 tokens with a JSON envelope to 2 with `-q`. Only loaded instructions and returned text are compared. Actual savings depend on provider context, caching, output and pricing. Reproduce with `python3 tools/measure_tokens.py --base 17dcd92` in the original GitLab checkout. Other clones can supply their own baseline revision. The benchmark uses optional tiktoken, or run with `--bytes` for a dependency-free comparison. The plugins do not need tiktoken.
+Against v0.2.3, the v0.3.0 skills measured 965 tokens combined versus 2,382 using `o200k_base` (59.5% fewer), including multi-chat routing. The example reply went from 83 tokens with a JSON envelope to 2 with `-q`. Only loaded instructions and returned text are compared. Actual savings depend on provider context, caching, output and pricing. Reproduce with `python3 tools/measure_tokens.py --base 17dcd92` in the original GitLab checkout. Other clones can supply their own baseline revision. The benchmark uses optional tiktoken, or run with `--bytes` for a dependency-free comparison. The plugins do not need tiktoken.
 
 ## Sessions and recovery
 
