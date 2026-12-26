@@ -1,5 +1,7 @@
 # Claude Code and Codex team bridge
 
+Version **0.3.1** adds compact Git reviews, low-effort questions and input warnings. It also checks Desktop reservation ownership before sending and prevents status polling from blocking a free chat. Update both helpers together after active turns finish. Desktop senders now need `--lease TOKEN` with `--check`.
+
 From **Codex**, select Claude Code GUI and ask “Work with Claude Code on this project. Have Claude review my changes, then verify the findings.” Name a desktop session if its existing history matters.
 
 From **Claude Code**, use `/codex-team:team Review my current changes with Codex`. In an existing session, use `/reload-plugins` or reopen the session if the command is missing. Both sides can ask questions, request read-only reviews and hand off authorized edits. The initiating agent checks the result.
@@ -38,17 +40,31 @@ The skills use `-q` for full plain-text replies. By default the CLI still return
 
     bridge=plugins/codex-team/skills/team/bridge.py
     python3 "$bridge" status -p "$PWD"
-    printf '%s' 'Check the staged diff. Return only blockers with locations.' | python3 "$bridge" review -qp "$PWD"
-    printf '%s' 'Summarize this contract in one sentence: …' | python3 "$bridge" ask --usage --max-chars 2000
+    python3 "$bridge" preview -q --diff plugins tests
+    printf '%s' 'Report blockers with locations.' | python3 "$bridge" review -qp "$PWD" --diff plugins tests
+    printf '%s' 'Summarize in one sentence …' | python3 "$bridge" ask --quick --usage --max-chars 2000
+
+### Focused changes
+
+Use `--diff PATH [PATH ...]` with `ask` or `review`. The bridge appends the selected Git patch directly to stdin for the peer. The sending model can write a short question without transcribing code. Use literal project-relative paths. Directories include their tracked contents. The default compares the working tree against HEAD, including staged changes. Use `--staged` for the index alone or `--base HEAD~1` for the working tree against an earlier commit. New files must be staged to appear. Running `preview -q --diff PATHS` shows the proposed attachment locally without calling either model. A later turn reads a fresh snapshot.
+
+The attachment keeps two lines of context, filenames and mode changes. Files with matching full Git object IDs, modes and hunks share a single patch. Other files retain their own hunks. Empty selections, unsupported file types, common secret filenames and some credential patterns stop the turn before sending. These checks are incomplete. Choose paths you know are safe, including removed lines. Never send secrets. Git external diff and text conversion are disabled. The raw diff limit is 8 MiB. Narrow the scope if needed.
+
+### Budget controls
 
 - `status` only reads local metadata. It works offline and never starts a provider turn. The bridge stores local session metadata, chat names, optional Desktop titles and numeric counters. It does not log prompts or replies. Avoid secrets in names and titles. Providers retain their own histories.
-- Bound stdin with `--max-chars N` or `TEAM_BRIDGE_MAX_CHARS`. The limit includes whitespace and line endings. Oversize input fails before launch. The setting does not cap model output, provider context or billing. Replies are never cut off.
+- Bound stdin with `--max-chars N` or `TEAM_BRIDGE_MAX_CHARS`. The limit includes whitespace, line endings and any attachment with its separator. The default with `--diff` is 64,000 characters. Other turns have no default character limit. Oversize input fails before launch. The setting does not cap model output, provider context or billing. Replies are never cut off.
+- Use `ask --quick` for simple questions. Both CLIs get `--effort low` for that request. Leave it off for hard problems. Review and edit keep the provider defaults. Claude Max login, project instructions, tool restrictions and approval rules stay in place.
+- The bridge warns when reported input reaches 32,000 tokens, including cache reads. Set `--warn-tokens N` or `TEAM_BRIDGE_WARN_TOKENS` to change this threshold. Zero disables it. The notice appears when crossing the threshold in JSON or on stderr with `-q`. Check `status` to see it again. A new measurement below the threshold re-arms the warning. No history is silently rotated or summarized. If the context has gone stale, start a new topic with `--new` and supply a short summary of anything still relevant.
 - Codex reports cumulative session counters. Its input includes cached tokens. `since_last_save` shows the difference between comparable snapshots for the same session, including any intervening activity. Never sum cumulative snapshots. No difference is shown for a new conversation, missing baseline or reset. Claude's provider report keeps cache reads and writes separate. Missing usage is unknown. Desktop interactions are outside these counters.
 - Batch related questions, make narrow requests and send only changed context on follow-up. Reuse a conversation while history matters. Use a fresh one for unrelated work. Prefer a local status check over asking a model whether a turn exists.
 
 ### Measurements
 
-Against v0.2.3, the v0.3.0 skills measured 965 tokens combined versus 2,382 using `o200k_base` (59.5% fewer), including multi-chat routing. The example reply went from 83 tokens with a JSON envelope to 2 with `-q`. Only loaded instructions and returned text are compared. Actual savings depend on provider context, caching, output and pricing. Reproduce with `python3 tools/measure_tokens.py --base 17dcd92` in the original GitLab checkout. Other clones can supply their own baseline revision. The benchmark uses optional tiktoken, or run with `--bytes` for a dependency-free comparison. The plugins do not need tiktoken.
+For four consecutive plugin changes ending at v0.3.0, the v0.3.1 attachment formatter reduced the combined patch text from 33,746 to 19,913 estimated tokens (41.0%). All three skills together went from 965 to 920. Measurements use `o200k_base`. Actual savings depend on provider context, tokenization, caching, output and pricing. To repeat the comparison, run the following command using the v0.3.0 revision for the selected remote. The benchmark uses optional tiktoken. Use `--bytes` instead for a dependency-free comparison. The plugins have no tokenizer dependency.
+
+    python3 tools/measure_tokens.py --base f1feb72 --history 4 --tip f1feb72  # GitLab
+    python3 tools/measure_tokens.py --base cb5320e --history 4 --tip cb5320e  # GitHub
 
 ## Sessions and recovery
 

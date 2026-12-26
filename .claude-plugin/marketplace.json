@@ -1,5 +1,6 @@
 {
   "name": "local-team-bridge",
+  "metadata": {"description": "Local Claude Code and Codex collaboration tools."},
   "owner": {"name": "Local Team Bridge"},
   "plugins": [{
     "name": "codex-team",
