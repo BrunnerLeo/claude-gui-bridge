@@ -1,8 +1,21 @@
-# Claude Code and Codex team bridge
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="release/codex/assets/icon-dark.png">
+  <img src="release/codex/assets/icon.png" width="92" height="92" alt="Brunner Code Bridge">
+</picture>
+
+# Brunner Code Bridge
+
+Ask Claude Code to review selected Git changes from Codex. Split an investigation between two background chats, compare their findings, and continue each conversation independently. For a visible macOS workflow, explicitly request a named Claude Desktop chat. The optional `codex-team` companion lets Claude Code ask Codex for help.
+
+An independent project by **Leo Brunner**. [Setup](#local-installation) · [Support](SUPPORT.md) · [Privacy](PRIVACY.md) · [Terms](TERMS.md) · [MIT license](LICENSE)
+
+## Before you start
+
+Use Python 3.9 or later and sign in directly through the destination CLI. Git is needed for patch attachments. The helper uses POSIX file locks. The visible Desktop workflow requires macOS and Computer Use permissions. Requests can share selected code and conversation context with the destination provider and consume usage on your accounts. Read the [privacy policy](PRIVACY.md) before sharing project files.
 
 Version **0.3.1** adds compact Git reviews, low-effort questions and input warnings. It also checks Desktop reservation ownership before sending and prevents status polling from blocking a free chat. Update both helpers together after active turns finish. Desktop senders now need `--lease TOKEN` with `--check`.
 
-From **Codex**, select Claude Code GUI and ask “Work with Claude Code on this project. Have Claude review my changes, then verify the findings.” Name a desktop session if its existing history matters.
+From **Codex**, try “Have Claude Code review my staged changes in src and tests in two background chats. Report only bugs you can reproduce.” The existing local marketplace lists this package as **Claude Code GUI**. Name a Desktop session if its existing history matters.
 
 From **Claude Code**, use `/codex-team:team Review my current changes with Codex`. In an existing session, use `/reload-plugins` or reopen the session if the command is missing. Both sides can ask questions, request read-only reviews and hand off authorized edits. The initiating agent checks the result.
 
