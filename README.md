@@ -15,6 +15,24 @@ Run from the desired project root. For example, from this repo:
 
 Modes are `ask`, `review`, and `edit`. Use `--new` to replace the saved thread pointer after a successful turn. The local state folder at `~/.local/state/claude-codex-team` stores IDs keyed by project root, target, channel and mode. Each provider keeps its own history. A project lock serializes helper calls. GUI activity and manual edits are outside the lock. Assign one owner per file. After timeouts check work before retrying. Approval, push and delegation rules are agent instructions. The helper also sets an environment guard against nested calls and selects CLI restrictions per mode.
 
+## Token use
+
+The skills use `-q` for full plain-text replies. By default the CLI still returns JSON for scripts. Errors during a turn retain the JSON error report and a nonzero exit code. Choose `--usage` instead of `-q` for counters. Keep prompts on stdin so they stay out of process arguments.
+
+    bridge=plugins/codex-team/skills/team/bridge.py
+    python3 "$bridge" status -p "$PWD"
+    printf '%s' 'Check the staged diff. Return only blockers with locations.' | python3 "$bridge" review -qp "$PWD"
+    printf '%s' 'Summarize this contract in one sentence: …' | python3 "$bridge" ask --usage --max-chars 2000
+
+- `status` only reads local metadata. It works offline and never starts a provider turn. Only session metadata and numeric counters are stored by the bridge, with no prompt, reply or transcript. Providers retain their own histories.
+- Bound stdin with `--max-chars N` or `TEAM_BRIDGE_MAX_CHARS`. The limit includes whitespace and line endings. Oversize input fails before launch. The setting does not cap model output, provider context or billing. Replies are never cut off.
+- Codex reports cumulative session counters. Its input includes cached tokens. `since_last_save` shows the difference between comparable snapshots for the same session, including any intervening activity. Never sum cumulative snapshots. No difference is shown for a new conversation, missing baseline or reset. Claude's provider report keeps cache reads and writes separate. Missing usage is unknown. Desktop interactions are outside these counters.
+- Batch related questions, make narrow requests and send only changed context on follow-up. Reuse a conversation while history matters. Use a fresh one for unrelated work. Prefer a local status check over asking a model whether a turn exists.
+
+### Measurements
+
+Against the v0.2.3 source, the compact skills at v0.2.4 measured 854 tokens combined versus 2,382 using `o200k_base`. The example reply went from 83 tokens with a JSON envelope to 2 with `-q`. Only loaded instructions and returned text are compared. Actual savings depend on provider context, caching, output and pricing. Reproduce with `python3 tools/measure_tokens.py --base 17dcd92` in the original GitLab checkout. Other clones can supply their own baseline revision. The benchmark uses optional tiktoken, or run with `--bytes` for a dependency-free comparison. The plugins do not need tiktoken.
+
 ## Sessions and recovery
 
 Choose the project root consistently. The helper uses `--project DIR` first, then a nonempty `CLAUDE_PROJECT_DIR`, then the current directory. It never searches for a parent Git repository. This keeps independent folders under a shared checkout separate. Paths resolve through symlinks. The root must be an existing directory containing the working directory or the working directory itself. This option selects the conversation and lock only. It does not change the CLI working directory or its permissions.
@@ -41,7 +59,7 @@ The bundled Claude binary can also install the companion locally. A separate Cla
 
 Keep both packaged bridge.py copies identical. Run `python3 -m unittest discover -s tests -v` for offline checks. The docs/superpowers files record earlier proposals. This README describes the installed behavior.
 
-### Turn restrictions in 0.2.3
+### Turn restrictions
 
 Codex uses read-only mode for questions and reviews. For questions it also disables shell execution, web search, image viewing and generation. Codex may still expose built-in utilities and supply project instructions. The helper rejects answers with unexpected item types after execution. This check cannot prevent a tool call. Use review when project inspection is needed. Both Codex subagent feature flags are disabled for new and resumed turns. Claude CLI questions use an empty tool list. Desktop sessions retain their own settings.
 

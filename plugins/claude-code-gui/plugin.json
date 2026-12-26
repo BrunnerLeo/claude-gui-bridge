@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "claude-code-gui",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Work with Claude Code through desktop sessions or project-specific CLI conversations.",
   "extensions": {
     "com.openai": {

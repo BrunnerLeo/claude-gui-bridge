@@ -18,7 +18,7 @@ class TeamTests(unittest.TestCase):
     def test_packages(self):
         self.assertEqual(SCRIPT.read_bytes(), (ROOT/'plugins/claude-code-gui/skills/team/bridge.py').read_bytes())
         for path in ROOT.glob('plugins/**/plugin.json'):
-            self.assertEqual(json.loads(path.read_text())['version'], '0.2.3')
+            self.assertEqual(json.loads(path.read_text())['version'], '0.2.4')
 
     def test_resume(self):
         cmd = bridge.command('codex','codex','review',SESSION)
